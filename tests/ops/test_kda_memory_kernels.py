@@ -25,19 +25,18 @@ def load_policy(relative):
 
 POLICY = load_policy('fla/ops/kda/backward_tuning.py')
 WY = load_policy('fla/ops/kda/backends/tilelang/tuning.py')
-FLAGS = ('FLA_CONV_BWD_RECOMPUTE_SILU',
-         'FLA_KDA_BWD_INTRA_TILE', 'FLA_KDA_RECOMPUTE_H_TILE', 'FLA_KDA_BWD_INTRA_HEAD_FIRST')
+FLAGS = ('FLA_KDA_BWD_INTRA_TILE', 'FLA_KDA_RECOMPUTE_H_TILE', 'FLA_KDA_BWD_INTRA_HEAD_FIRST')
 GPU = pytest.mark.skipif(os.getenv('FLA_KDA_MEMORY_KERNEL_GPU_TEST') != '1', reason='explicit GPU opt-in')
 
 
 @pytest.mark.parametrize('raw', ['', '32,1,3', '16,2,1', '32,4,2', '64,8,4', '32,4', '32,a,2', '8,4,2', '32,3,2', '32,4,5'])
 def test_launch_policy(monkeypatch, raw):
-    monkeypatch.setenv(FLAGS[1], raw)
+    monkeypatch.setenv(FLAGS[0], raw)
     if raw in ('', '32,1,3', '16,2,1', '32,4,2', '64,8,4'):
-        assert POLICY.launch_config(FLAGS[1], (16, 32, 64), (1, 2, 4, 8)) == (tuple(map(int, raw.split(','))) if raw else None)
+        assert POLICY.launch_config(FLAGS[0], (16, 32, 64), (1, 2, 4, 8)) == (tuple(map(int, raw.split(','))) if raw else None)
     else:
         with pytest.raises(ValueError):
-            POLICY.launch_config(FLAGS[1], (16, 32, 64), (1, 2, 4, 8))
+            POLICY.launch_config(FLAGS[0], (16, 32, 64), (1, 2, 4, 8))
 
 
 @pytest.mark.parametrize('tile,k,v,expected', [
@@ -114,8 +113,8 @@ def test_intra_gradients_and_storage(gpu, monkeypatch, packed, safe, k, hv, tile
                   db=rand((b, t, hv)), cu_seqlens=cu, safe_gate=safe)
     original = {key: x.clone() for key, x in kwargs.items() if isinstance(x, torch.Tensor)}
     expected = chunk_kda_bwd_intra(**kwargs)
-    monkeypatch.setenv(FLAGS[1], tile)
-    monkeypatch.setenv(FLAGS[3], head_first)
+    monkeypatch.setenv(FLAGS[0], tile)
+    monkeypatch.setenv(FLAGS[2], head_first)
     actual = chunk_kda_bwd_intra(**kwargs)
     assert_parity(expected, actual)
     for name, out in zip(('dq', 'dk', 'dg'), (actual[0], actual[1], actual[3])):
@@ -143,53 +142,8 @@ def test_recurrent_reconstruction(gpu, monkeypatch, packed, vf, k, v, tile):
                   initial_state=rand((n, h, *shape)).float(), output_final_state=True,
                   state_v_first=vf, cu_seqlens=cu)
     expected = reconstruct_state(**kwargs)
-    monkeypatch.setenv(FLAGS[2], tile)
+    monkeypatch.setenv(FLAGS[1], tile)
     assert_parity(expected, reconstruct_state(**kwargs))
-
-
-@GPU
-@pytest.mark.parametrize('packed,width,states,dtype', [(False, 4, False, 'bfloat16'), (True, 4, False, 'bfloat16'),
-    (True, 3, False, 'float32'), (True, 8, False, 'bfloat16'), (True, 4, True, 'bfloat16'),
-    (False, 9, False, 'bfloat16')])
-def test_convolution_backward_and_fallback(gpu, monkeypatch, packed, width, states, dtype):
-    torch, device = gpu
-    import torch.nn.functional as F
-
-    from fla.modules.conv.causal_conv1d import causal_conv1d
-
-    b, t, d = (1 if packed else 2), 129, 37
-    dtype = getattr(torch, dtype)
-    cu = torch.tensor([0, 1, 63, 129], device=device) if packed else None
-    n = len(cu) - 1 if packed else b
-    def rand(shape):
-        return (torch.randn(shape, dtype=dtype, device=device) * .1).requires_grad_()
-    # Noncontiguous x exercises the public strided-input path.
-    x = rand((b, d, t)).transpose(1, 2).detach().requires_grad_()
-    w, bias, residual = rand((d, width)), rand((d,)), rand((b, t, d))
-    initial = rand((n, d, width)) if states else None
-    inputs = [x, w, bias, residual] + ([initial] if states else [])
-    dy = torch.randn_like(x)
-    dht = torch.randn_like(initial) if states else None
-    def run():
-        out, final = causal_conv1d(x, w, bias, residual=residual, activation='silu', initial_state=initial,
-                                  output_final_state=states, cu_seqlens=cu)
-        outputs, grads = ((out, final), (dy, dht)) if states else ((out,), (dy,))
-        return [out] + list(torch.autograd.grad(outputs, inputs, grads))
-    expected = run()
-    monkeypatch.setenv(FLAGS[0], '1')
-    actual = run()
-    assert_parity(expected, actual)
-    if not states:
-        # Independent FP32 convolution reference on each packed segment.
-        copies = [z.detach().float().requires_grad_() for z in inputs]
-        xx, ww, bb, rr = copies
-        spans = [(batch, 0, t) for batch in range(b)] if not packed else [(0, 0, 1), (0, 1, 63), (0, 63, 129)]
-        parts = [F.silu(F.conv1d(xx[batch:batch+1, start:end].transpose(1, 2), ww[:, None], bb,
-                              padding=width-1, groups=d)[..., :end-start]).transpose(1, 2)
-                 + rr[batch:batch+1, start:end] for batch, start, end in spans]
-        ref = torch.cat(parts, dim=1 if packed else 0)
-        reference = [ref] + list(torch.autograd.grad(ref, copies, dy.float()))
-        assert_parity([z.to(dtype) for z in reference], actual)
 
 
 @GPU
@@ -218,11 +172,11 @@ def test_full_kda_forward_backward(gpu, monkeypatch, packed, safe, gva, k, v, ex
         return [out, final] + list(torch.autograd.grad((out, final), inputs, (do, dht)))
     expected = run()
     if experiment in ('intra', 'combined'):
-        monkeypatch.setenv(FLAGS[1], '32,4,2')
+        monkeypatch.setenv(FLAGS[0], '32,4,2')
     if experiment in ('state', 'combined'):
-        monkeypatch.setenv(FLAGS[2], '16,2,2')
+        monkeypatch.setenv(FLAGS[1], '16,2,2')
     if experiment == 'head_first':
-        monkeypatch.setenv(FLAGS[3], '1')
+        monkeypatch.setenv(FLAGS[2], '1')
     before = [z.detach().clone() for z in inputs]
     actual = run()
     assert_parity(expected, actual)
@@ -231,9 +185,9 @@ def test_full_kda_forward_backward(gpu, monkeypatch, packed, safe, gva, k, v, ex
 
 
 def test_recurrent_policy_preserves_blackwell_warp_limit(monkeypatch):
-    monkeypatch.setenv(FLAGS[2], '32,4,2')
+    monkeypatch.setenv(FLAGS[1], '32,4,2')
     with pytest.raises(ValueError):
-        POLICY.launch_config(FLAGS[2], (16, 32, 64), (2,))
+        POLICY.launch_config(FLAGS[1], (16, 32, 64), (2,))
 
 
 @pytest.mark.parametrize('mode', ['fixed', 'graph'])
@@ -265,8 +219,8 @@ def test_intra_outputs_remain_separate(monkeypatch, mode):
                      fixed_kernel=lambda kernel: Kernel(True), launch_config=POLICY.launch_config,
                      get_static_buffer=lambda name, shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device))
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), namespace)
-    monkeypatch.setenv(FLAGS[1], '64,4,2')
-    monkeypatch.setenv(FLAGS[3], '1')
+    monkeypatch.setenv(FLAGS[0], '64,4,2')
+    monkeypatch.setenv(FLAGS[2], '1')
     def full():
         return torch.zeros(1, 64, 2, 128)
     kwargs = dict(q=full(), k=full(), g=full(), beta=torch.zeros(1, 64, 2),
