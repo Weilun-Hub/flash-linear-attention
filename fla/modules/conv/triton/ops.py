@@ -5,13 +5,15 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
+import os
+
 import torch
 import triton
 from einops import rearrange
 
 from fla.modules.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
-from fla.utils import input_guard
+from fla.utils import IS_NVIDIA, input_guard
 
 from .kernels import (
     causal_conv1d_bwd_kernel,
@@ -174,8 +176,21 @@ def causal_conv1d_bwd(
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
     NB = triton.cdiv(B*T, 1024)
 
+    option = os.environ.get('FLA_CONV_BWD_PREPARE_SILU', '0')
+    if option not in ('0', '1'):
+        raise ValueError('FLA_CONV_BWD_PREPARE_SILU must be 0 or 1')
+    prepare_silu = (option == '1' and IS_NVIDIA and activation in ('silu', 'swish')
+                    and weight is not None and W <= 8 and initial_state is None and dht is None)
+    backward_dy = dy
+    backward_activation = activation
     y = None
-    if activation is not None:
+    if prepare_silu:
+        from .silu_backward import _prepare_silu_gradient
+
+        backward_dy = _prepare_silu_gradient(x, dy, weight, bias, cu_seqlens, chunk_indices, BT)
+        stride_dy_n, stride_dy_t, stride_dy_d = backward_dy.stride()
+        backward_activation = None
+    elif activation is not None:
         y, _ = causal_conv1d_fwd(
             x=x,
             weight=weight,
@@ -203,7 +218,7 @@ def causal_conv1d_bwd(
         bias=bias,
         initial_state=initial_state,
         dht=dht,
-        dy=dy,
+        dy=backward_dy,
         dx=dx,
         dw=dw,
         db=db,
@@ -225,7 +240,7 @@ def causal_conv1d_bwd(
         stride_dy_n=stride_dy_n,
         stride_dy_t=stride_dy_t,
         stride_dy_d=stride_dy_d,
-        ACTIVATION=activation,
+        ACTIVATION=backward_activation,
     )
     if weight is not None:
         dw = dw.sum(0).to(weight)
