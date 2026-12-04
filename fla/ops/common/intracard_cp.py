@@ -1052,9 +1052,12 @@ def prepare_intracard_fwd_affine_summary(
     max_splits: int = 32,
     use_tf32x3_affine_chain: bool = False,
 ) -> IntraCardAffineSummary | None:
-    """Prepare per-split summaries once for a single contiguous CP sequence."""
+    """Prepare split summaries for CP exchange and the local forward scan."""
     K = k.shape[-1]
-    if cu_seqlens is None or cu_seqlens.numel() != 2 or not 16 <= K <= 128:
+    if cu_seqlens is None or not 16 <= K <= 128:
+        return None
+    packed = cu_seqlens.numel() != 2
+    if packed and os.getenv('FLA_KDA_PACKED_FWD_SUMMARY_REUSE', '0') != '1':
         return None
 
     cached = _prepare_intracard_cache_entry(
@@ -1065,7 +1068,10 @@ def prepare_intracard_fwd_affine_summary(
         max_splits=max_splits,
         device=k.device,
     )
-    if cached is not None and cached.split_info.num_split_seqs != 1:
+    # CP forward exports the last local sequence, unlike backward's first.
+    if packed and (cached is None or cached.split_info.split_seq_ids[-1] != cu_seqlens.numel() - 2):
+        return None
+    if not packed and cached is not None and cached.split_info.num_split_seqs != 1:
         return None
 
     split_cu_seqlens = cu_seqlens if cached is None else cached.cu_seqlens_split_flat
@@ -1082,10 +1088,17 @@ def prepare_intracard_fwd_affine_summary(
         chunk_size=chunk_size,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
     )
+    per_rank = hm[0] if num_summaries == 1 else None
+    if packed:
+        last_count = cached.split_info.num_subseqs[-1]
+        per_rank = compose_affine_summaries(
+            hm[-last_count:], forward=True,
+            use_tf32x3_affine_chain=use_tf32x3_affine_chain,
+        )
     return IntraCardAffineSummary(
         cache=cached,
         per_split=hm,
-        per_rank=hm[0] if num_summaries == 1 else None,
+        per_rank=per_rank,
         forward=True,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
     )

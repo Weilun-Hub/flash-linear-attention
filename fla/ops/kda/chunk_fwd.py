@@ -113,6 +113,7 @@ def chunk_kda_fwd(
             )
             use_flat_merge = (
                 cp_context.num_seqs == 1
+                and cu_seqlens is not None and cu_seqlens.numel() == 2
                 and cp_context.pre_num_ranks + cp_context.post_num_ranks + 1 == cp_world_size
             )
             if use_flat_merge:
