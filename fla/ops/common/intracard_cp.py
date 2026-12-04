@@ -30,6 +30,7 @@ from fla.ops.common.chunk_delta_h import (
     _state_backward_launch,
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
 )
+from fla.ops.common.intracard_tuning import launch_prescan
 from fla.ops.cp.chunk_delta_h import pre_process_bwd_kernel_merged, pre_process_fwd_kernel_merged
 from fla.ops.cp.comm import all_gather_into_tensor
 from fla.ops.utils.index import prepare_chunk_indices, prepare_chunk_offsets
@@ -370,7 +371,7 @@ def intracard_pre_scan(
     def grid(meta):
         return (triton.cdiv(V, meta['BLOCK_SIZE']) + triton.cdiv(K, meta['BLOCK_SIZE']), HV, S_split)
 
-    pre_process_fwd_kernel_merged[grid](
+    launch_prescan(pre_process_fwd_kernel_merged, 'forward', grid,
         k=kg,
         v=u,
         w=w,
@@ -420,7 +421,7 @@ def intracard_pre_scan_bwd(
     def grid(meta):
         return (triton.cdiv(V, meta['BLOCK_SIZE']) + triton.cdiv(K, meta['BLOCK_SIZE']), HV, S_split)
 
-    pre_process_bwd_kernel_merged[grid](
+    launch_prescan(pre_process_bwd_kernel_merged, 'backward', grid,
         q=q,
         k=k,
         w=w,
@@ -1107,7 +1108,10 @@ def prepare_intracard_bwd_affine_summary(
 ) -> IntraCardAffineSummary | None:
     """Prepare per-split backward summaries once for CP and the local reverse scan."""
     K = q.shape[-1]
-    if scale is None or cu_seqlens is None or cu_seqlens.numel() != 2 or not 16 <= K <= 128:
+    if scale is None or cu_seqlens is None or not 16 <= K <= 128:
+        return None
+    packed = cu_seqlens.numel() != 2
+    if packed and os.getenv('FLA_KDA_PACKED_BWD_SUMMARY_REUSE', '0') != '1':
         return None
 
     cached = _prepare_intracard_cache_entry(
@@ -1118,7 +1122,11 @@ def prepare_intracard_bwd_affine_summary(
         max_splits=max_splits,
         device=q.device,
     )
-    if cached is not None and cached.split_info.num_split_seqs != 1:
+    # CP backward exports the first local sequence's summary. Only its split
+    # summaries may be composed together; later packed sequences are independent.
+    if packed and (cached is None or cached.split_info.split_seq_ids[0] != 0):
+        return None
+    if not packed and cached is not None and cached.split_info.num_split_seqs != 1:
         return None
 
     split_cu_seqlens = cu_seqlens if cached is None else cached.cu_seqlens_split_flat
@@ -1138,10 +1146,17 @@ def prepare_intracard_bwd_affine_summary(
         chunk_size=chunk_size,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
     )
+    per_rank = dhm[0] if num_summaries == 1 else None
+    if packed:
+        first_count = cached.split_info.num_subseqs[0]
+        per_rank = compose_affine_summaries(
+            dhm[:first_count], forward=False,
+            use_tf32x3_affine_chain=use_tf32x3_affine_chain,
+        )
     return IntraCardAffineSummary(
         cache=cached,
         per_split=dhm,
-        per_rank=dhm[0] if num_summaries == 1 else None,
+        per_rank=per_rank,
         forward=False,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
     )
