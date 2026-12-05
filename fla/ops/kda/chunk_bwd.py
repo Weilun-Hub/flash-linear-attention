@@ -632,6 +632,8 @@ def chunk_kda_bwd(
     intra_summary_kwargs = (
         {"intra_affine_summary": intra_affine_summary} if intra_affine_summary is not None else {}
     )
+    from fla.ops.kda.dhu_capture import begin_capture, finish_capture
+    capture = begin_capture(locals())
     dh, dh0, dv = state_backward(
         q=qg,
         k=kg,
@@ -722,4 +724,5 @@ def chunk_kda_bwd(
             lower_bound=lower_bound,
         )
 
+    finish_capture(capture, (dq, dk, dv, db, dg, dh0, dA, dbias))
     return dq, dk, dv, db, dg, dh0, dA, dbias
