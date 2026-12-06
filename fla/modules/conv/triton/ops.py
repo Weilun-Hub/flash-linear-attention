@@ -179,6 +179,21 @@ def causal_conv1d_bwd(
     option = os.environ.get('FLA_CONV_BWD_PREPARE_SILU', '0')
     if option not in ('0', '1'):
         raise ValueError('FLA_CONV_BWD_PREPARE_SILU must be 0 or 1')
+    tiled_option = os.environ.get('FLA_CONV_BWD_TILED_SILU', '0')
+    if tiled_option not in ('0', '1'):
+        raise ValueError('FLA_CONV_BWD_TILED_SILU must be 0 or 1')
+    if (tiled_option == '1' and IS_NVIDIA and W == 4 and BT == 64
+            and activation in ('silu', 'swish') and initial_state is None and dht is None
+            and x.dtype in (torch.bfloat16, torch.float32) and dy.dtype == x.dtype
+            and weight.dtype == x.dtype and weight.is_contiguous()
+            and (bias is None or (bias.dtype == x.dtype and bias.is_contiguous()))
+            and (cu_seqlens is None or B == 1)):
+        from .silu_backward_tiled import _tiled_silu_backward
+
+        dx, dw, db = _tiled_silu_backward(
+            x, dy, weight, bias, cu_seqlens, chunk_indices, BT, split_halo=True,
+        )
+        return dx.view(shape), dw, db, dy if residual is not None else None, None
     prepare_silu = (option == '1' and IS_NVIDIA and activation in ('silu', 'swish')
                     and weight is not None and W <= 8 and initial_state is None and dht is None)
     backward_dy = dy
